@@ -494,7 +494,7 @@ function ScanOverlay({ onClose, onDetected }) {
     try {
       const body = manual
         ? { manualQuery: manual }
-        : { imageBase64: imageBase64.split(",")[1], useGemini: gemini };
+        : { imageBase64: imageBase64.split(",")[1], imageMimeType: imageBase64.slice(5, imageBase64.indexOf(";")), useGemini: gemini };
 
       const res = await fetch("/api/scan", {
         method: "POST",
@@ -504,7 +504,7 @@ function ScanOverlay({ onClose, onDetected }) {
       const parsed = await res.json();
 
       if (parsed.error) {
-        setErrMsg("Não consegui identificar. Digite o nome do disco abaixo para buscar.");
+        setErrMsg(res.ok ? "Não consegui identificar. Digite o nome do disco abaixo para buscar." : (parsed.error || "O serviço de reconhecimento está indisponível. Tente buscar pelo nome."));
         setPhase("manual");
       } else {
         setResult(parsed);

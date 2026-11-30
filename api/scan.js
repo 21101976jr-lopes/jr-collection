@@ -6,7 +6,7 @@ export default async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
   try {
-    const { imageBase64, manualQuery, discogsId, useGemini } = req.body;
+    const { imageBase64, manualQuery, discogsId, useGemini, imageMimeType = "image/jpeg" } = req.body;
 
     const discogsHeaders = {
       "User-Agent": "JrCollectionApp/1.0",
@@ -31,6 +31,7 @@ export default async function handler(req, res) {
 
     // ── Path 2: AI image recognition ─────────────────────────────────────
     let aiResult = null;
+    let recognitionFailed = false;
 
     if (!manualQuery) {
       if (!imageBase64) return res.status(400).json({ error: "Imagem não enviada" });
@@ -48,7 +49,7 @@ export default async function handler(req, res) {
                   parts: [
                     {
                       inline_data: {
-                        mime_type: "image/jpeg",
+                        mime_type: imageMimeType,
                         data: imageBase64
                       }
                     },
@@ -77,6 +78,7 @@ Se não conseguir identificar: {"error":"não identificado"}`
             }
           );
           const geminiData = await geminiRes.json();
+          if (!geminiRes.ok) throw new Error(`Gemini HTTP ${geminiRes.status}`);
           const raw = geminiData.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
           if (raw) {
             const parsed = JSON.parse(raw.replace(/```json|```/g, "").trim());
@@ -85,6 +87,7 @@ Se não conseguir identificar: {"error":"não identificado"}`
             }
           }
         } catch(e) {
+          recognitionFailed = true;
           console.error("Gemini error:", e.message);
         }
       }
@@ -100,12 +103,12 @@ Se não conseguir identificar: {"error":"não identificado"}`
               "anthropic-version": "2023-06-01",
             },
             body: JSON.stringify({
-              model: "claude-sonnet-4-20250514",
+              model: process.env.ANTHROPIC_SCAN_MODEL || "claude-sonnet-4-6",
               max_tokens: 1000,
               messages: [{
                 role: "user",
                 content: [
-                  { type: "image", source: { type: "base64", media_type: "image/jpeg", data: imageBase64 } },
+                  { type: "image", source: { type: "base64", media_type: imageMimeType, data: imageBase64 } },
                   { type: "text", text: `Você é um especialista em discos de vinil com foco especial em música brasileira: sertanejo, MPB, novelas, axé, pagode, forró, e também rock/pop internacional.
 
 Analise MUITO CUIDADOSAMENTE esta capa. Leia CADA PALAVRA visível.
@@ -128,15 +131,19 @@ Se não conseguir identificar nada: {"error":"não identificado"}` }
             })
           });
           const aiData = await aiRes.json();
+          if (!aiRes.ok) throw new Error(`Claude HTTP ${aiRes.status}: ${aiData.error?.type || "provider_error"}`);
           const raw = aiData.content?.map(b=>b.text||"").join("").trim();
+          if (!raw) throw new Error("Claude returned no text");
           const parsed = JSON.parse(raw.replace(/```json|```/g,"").trim());
           if (!parsed.error) aiResult = parsed;
         } catch(e) {
+          recognitionFailed = true;
           console.error("Claude error:", e.message);
         }
       }
 
       if (!aiResult) {
+        if (recognitionFailed) return res.status(502).json({ error:"O serviço de reconhecimento está indisponível. A busca por nome continua disponível.", needsManualSearch:true });
         return res.status(200).json({ error:"não identificado", needsManualSearch:true });
       }
     }
@@ -161,11 +168,14 @@ Se não conseguir identificar nada: {"error":"não identificado"}` }
       if (discogsResults.length >= 5) break;
       try {
         const searchRes = await fetch(
-          `https://api.discogs.com/database/search?q=${encodeURIComponent(q)}&type=release&per_page=5`,
+          `https://api.discogs.com/database/search?q=${encodeURIComponent(q)}&type=release&format=Vinyl&per_page=20${!manualQuery && artist && album && q === `${artist} ${album}` ? `&artist=${encodeURIComponent(artist)}&release_title=${encodeURIComponent(album)}` : ""}`,
           { headers: discogsHeaders }
         );
         const searchJson = await searchRes.json();
-        const results = searchJson.results || [];
+        if (!searchRes.ok) return res.status(502).json({ error:"A consulta ao Discogs está indisponível. Tente novamente mais tarde." });
+        const normalize = value => String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+        const target = normalize(manualQuery || `${artist} ${album}`);
+        const results = [...(searchJson.results || [])].sort((a, b) => Number(normalize(b.title) === target) - Number(normalize(a.title) === target));
 
         for (const r of results) {
           if (!discogsResults.find(x => x.id === r.id)) {
